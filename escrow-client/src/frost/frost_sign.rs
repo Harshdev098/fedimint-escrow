@@ -11,7 +11,7 @@ use frost_secp256k1_tr::Identifier;
 use frost_secp256k1_tr::keys::{KeyPackage, PublicKeyPackage};
 use frost_secp256k1_tr::round1::{SigningCommitments, SigningNonces};
 use frost_secp256k1_tr::round2::SignatureShare;
-use futures::future::{join_all, try_join_all};
+use futures::future::join_all;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -30,6 +30,7 @@ const INBOX_MESSAGE_LIFETIME: Duration = Duration::from_secs(60 * 60);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_QUEUED_MESSAGES_PER_ESCROW: usize = 128;
 const MAX_QUEUED_ESCROWS: usize = 1024;
+const MAX_QUEUED_MESSAGES_PER_SENDER: usize = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SigningError {
@@ -188,6 +189,14 @@ impl<T: SigningTransport + 'static> SigningMux<T> {
                 while queue.front().is_some_and(expired) {
                     queue.pop_front();
                 }
+
+                let from_sender = queue.iter().filter(|queued| queued.from == from).count();
+                if from_sender >= MAX_QUEUED_MESSAGES_PER_SENDER
+                    && let Some(oldest) = queue.iter().position(|queued| queued.from == from)
+                {
+                    queue.remove(oldest);
+                }
+
                 if queue.len() >= MAX_QUEUED_MESSAGES_PER_ESCROW {
                     queue.pop_front();
                 }
@@ -466,11 +475,39 @@ pub async fn sign_as_coordinator<T: SigningTransport + 'static>(
     timeout: Duration,
     rotation: u64,
 ) -> Result<(Outcome, schnorr::Signature), SigningError> {
+    let quorum = *key_package.min_signers();
+    coordinate(
+        mux,
+        key_package,
+        pubkey_package,
+        escrow_id,
+        caller_outcome,
+        decision_hash_for,
+        timeout,
+        rotation,
+        quorum,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn coordinate<T: SigningTransport + 'static>(
+    mux: &SigningMux<T>,
+    key_package: &KeyPackage,
+    pubkey_package: &PublicKeyPackage,
+    escrow_id: EscrowId,
+    caller_outcome: Outcome,
+    decision_hash_for: impl Fn(Outcome) -> [u8; 32],
+    timeout: Duration,
+    rotation: u64,
+    quorum: u16,
+    excluded: &[Identifier],
+) -> Result<(Outcome, schnorr::Signature), SigningError> {
     if !caller_outcome.is_valid() {
         return Err(SigningError::InvalidOutcome);
     }
 
-    let min_signers = *key_package.min_signers();
     let deadline = now().checked_add(timeout).ok_or(SigningError::Timeout)?;
     let consortium_pubkey = FrostDkgSessionRecord::consortium_pubkey(pubkey_package)?;
 
@@ -481,8 +518,9 @@ pub async fn sign_as_coordinator<T: SigningTransport + 'static>(
         mux,
         &escrow_id,
         deadline,
-        min_signers,
+        quorum,
         (caller_outcome, caller_commitments),
+        excluded,
     )
     .await?;
 
@@ -491,7 +529,7 @@ pub async fn sign_as_coordinator<T: SigningTransport + 'static>(
         mux.caller,
         winner,
         caller_outcome,
-        usize::from(min_signers),
+        usize::from(quorum),
         rotation,
     );
 
@@ -502,13 +540,19 @@ pub async fn sign_as_coordinator<T: SigningTransport + 'static>(
     let request = ArbiterMessage::Request {
         signing_package: package.serialize()?,
     };
-    try_join_all(
-        signers
-            .iter()
-            .filter(|id| **id != mux.caller)
-            .map(|id| mux.send(id, escrow_id, request.clone())),
-    )
-    .await?;
+
+    let unreachable: Vec<Identifier> =
+        join_all(signers.iter().filter(|id| **id != mux.caller).map(|id| {
+            let request = request.clone();
+            async move { mux.send(id, escrow_id, request).await.err().map(|_| *id) }
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    if !unreachable.is_empty() {
+        return Err(SigningError::MissingShares(unreachable));
+    }
 
     let mut shares = BTreeMap::new();
     if signers.contains(&mux.caller) {
@@ -540,6 +584,7 @@ async fn collect_votes<T: SigningTransport + 'static>(
     deadline: SystemTime,
     min_signers: u16,
     caller_vote: (Outcome, SigningCommitments),
+    excluded: &[Identifier],
 ) -> Result<(Outcome, Votes), SigningError> {
     let mut votes = BTreeMap::new();
     votes.insert(mux.caller, caller_vote);
@@ -554,11 +599,21 @@ async fn collect_votes<T: SigningTransport + 'static>(
             Err(SigningError::Timeout) => return Err(SigningError::NoQuorum),
             other => other?,
         };
-        if let Some(vote) = accept_vote(message) {
-            // the latest vote of an arbiter counts
+        if !excluded.contains(&from)
+            && let Some(vote) = accept_vote(message)
+        {
             votes.insert(from, vote);
         }
     }
+}
+
+fn exclude(excluded: &mut Vec<Identifier>, ids: &[Identifier], max: usize) {
+    for id in ids {
+        excluded.retain(|other| other != id);
+        excluded.push(*id);
+    }
+    let too_many = excluded.len().saturating_sub(max);
+    excluded.drain(..too_many);
 }
 
 /// The vote in a message, if it is a vote that is still valid.
@@ -750,6 +805,12 @@ pub async fn sign_with_failover<T: SigningTransport + 'static>(
 
     let slot_secs = slot.as_secs().max(1);
     let deadline = now().checked_add(timeout).ok_or(SigningError::Timeout)?;
+    let min_signers = *key_package.min_signers();
+    let max_excluded = mux
+        .participants
+        .len()
+        .saturating_sub(usize::from(min_signers));
+    let mut excluded: Vec<Identifier> = Vec::new();
 
     loop {
         if now() >= deadline {
@@ -766,7 +827,7 @@ pub async fn sign_with_failover<T: SigningTransport + 'static>(
             // rotation
             let coordinator = coordinator_for_slot(&mux.participants, &escrow_id, slot_number);
             let result = if coordinator == mux.caller {
-                sign_as_coordinator(
+                coordinate(
                     mux,
                     key_package,
                     pubkey_package,
@@ -775,6 +836,8 @@ pub async fn sign_with_failover<T: SigningTransport + 'static>(
                     &decision_hash_for,
                     time_left,
                     slot_number,
+                    min_signers,
+                    &excluded,
                 )
                 .await
                 .map(Some)
@@ -804,7 +867,12 @@ pub async fn sign_with_failover<T: SigningTransport + 'static>(
                     | SigningError::BadSignature
                     | SigningError::Encoding(_)),
                 ) => return Err(e),
-                Err(e) => warn!("signing in slot {slot_number} failed: {e}, trying the next slot"),
+                Err(e) => {
+                    if let SigningError::MissingShares(ids) | SigningError::BadShares(ids) = &e {
+                        exclude(&mut excluded, ids, max_excluded);
+                    }
+                    warn!("signing in slot {slot_number} failed: {e}, trying the next slot");
+                }
             }
         }
 

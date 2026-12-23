@@ -1,6 +1,7 @@
 /target
 /target-nix
 /tmp/
+/result
 
 
 .cargo/registry

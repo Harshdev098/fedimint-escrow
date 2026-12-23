@@ -30,6 +30,9 @@
           export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="''${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-} -C link-arg=-lstdc++"
         '';
       in {
+        packages = {
+          wasmBundle = fedimint.packages.${system}.wasmBundle;
+        };
         devShells = extraShells // {
           default = upstream.default.overrideAttrs (old: {
             shellHook = (old.shellHook or "") + linkHook + installHook;
