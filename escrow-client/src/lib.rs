@@ -1687,6 +1687,11 @@ impl EscrowClientModule {
         let operation: OperationLogEntry = self.escrow_operation(operation_id).await?;
         let meta = operation.meta::<EscrowOperationMeta>();
         let txid = meta.txid;
+        let out_points: Vec<OutPoint> = meta
+            .out_point_indices
+            .iter()
+            .map(|&out_idx| OutPoint { txid, out_idx })
+            .collect();
         let client_ctx = self.client_ctx.clone();
 
         Ok(self.client_ctx.outcome_or_updates(
@@ -1695,6 +1700,9 @@ impl EscrowClientModule {
             |state| !matches!(state, EscrowInputSMState::Pending),
             move || {
                 let client_ctx = client_ctx.clone();
+                let out_points = out_points.clone();
+                let action = meta.action.clone();
+
                 stream! {
                     yield EscrowInputSMState::Pending;
 
@@ -1706,7 +1714,14 @@ impl EscrowClientModule {
                         .await
                     {
                         Ok(()) => {
-                            match meta.action {
+                            if let Err(e) = client_ctx
+                                .await_primary_module_outputs(operation_id, out_points)
+                                .await
+                            {
+                                yield EscrowInputSMState::Failed { reason: e.to_string() };
+                                return;
+                            }
+                            match action {
                                 EscrowAction::Released => yield EscrowInputSMState::Released,
                                 EscrowAction::Refunded  => yield EscrowInputSMState::Refunded,
                                 EscrowAction::Split => yield EscrowInputSMState::Split,
