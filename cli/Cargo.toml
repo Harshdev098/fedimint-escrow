@@ -9,6 +9,7 @@ name = "fedimint-escrow-cli"
 publish = false
 readme.workspace = true
 repository.workspace = true
+version.workspace = true
 
 [[bin]]
 name = "fedimint-cli"

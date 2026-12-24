@@ -3325,7 +3325,7 @@ dependencies = [
 
 [[package]]
 name = "fedimint-escrow-cli"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "fedimint-build",
@@ -3337,7 +3337,7 @@ dependencies = [
 
 [[package]]
 name = "fedimint-escrow-client"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3369,7 +3369,7 @@ dependencies = [
 
 [[package]]
 name = "fedimint-escrow-common"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3384,7 +3384,7 @@ dependencies = [
 
 [[package]]
 name = "fedimint-escrow-fedimintd"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "fedimint-build",
@@ -3396,7 +3396,7 @@ dependencies = [
 
 [[package]]
 name = "fedimint-escrow-reader"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "fedimint-api-client",
@@ -3408,7 +3408,7 @@ dependencies = [
 
 [[package]]
 name = "fedimint-escrow-server"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "assert_matches",
@@ -3433,7 +3433,7 @@ dependencies = [
 
 [[package]]
 name = "fedimint-escrow-tests"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "fedimint-client",

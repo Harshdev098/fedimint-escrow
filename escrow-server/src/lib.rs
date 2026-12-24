@@ -39,7 +39,7 @@ use fedimint_server_core::{
 };
 use futures::StreamExt;
 use strum::IntoEnumIterator;
-use tracing::{debug, info};
+use tracing::debug;
 
 mod db;
 use crate::db::{
@@ -306,7 +306,15 @@ impl ServerModule for Escrow {
             return Err(EscrowOutputError::AlreadyExists);
         }
 
-        info!(target: LOG_MODULE_ESCROW, "Creating escrow contract: escrow_id={:?}",contract.escrow_id);
+        let fee = self
+            .cfg
+            .consensus
+            .fee_consensus
+            .creation_fee(contract.all_keys().len());
+
+        if contract.amount <= fee {
+            return Err(EscrowOutputError::AmountBelowCreationFee);
+        }
 
         dbtx.insert_entry(&EscrowContractKey(contract.escrow_id), contract)
             .await;
@@ -327,15 +335,6 @@ impl ServerModule for Escrow {
             &EscrowOutputOutcome::new_v0(),
         )
         .await;
-        let fee = self
-            .cfg
-            .consensus
-            .fee_consensus
-            .creation_fee(contract.all_keys().len());
-
-        if contract.amount <= fee {
-            return Err(EscrowOutputError::AmountBelowCreationFee);
-        }
 
         debug!(target: LOG_MODULE_ESCROW, "Escrow contract stored successfully for escrow_id: {:?}", contract.escrow_id);
 

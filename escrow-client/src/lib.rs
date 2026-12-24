@@ -835,6 +835,7 @@ impl EscrowClientModule {
     ) -> Result<CreateContractResponse, anyhow::Error> {
         let funder_key = funder_key.unwrap_or_else(|| self.escrow_key.public_key());
         let now = self.federation_unix_time().await?;
+        anyhow::ensure!(now > 0, "the federation time is not available yet");
         let timeout_deadline = now
             .checked_add(timeout.as_secs())
             .ok_or_else(|| anyhow!("escrow timeout exceeds"))?;
@@ -874,6 +875,11 @@ impl EscrowClientModule {
             default_fallback,
             now,
         )?;
+
+        anyhow::ensure!(
+            amount > self.creation_fee(contract.all_keys().len()),
+            "amount must be larger than the creation fee"
+        );
 
         let output_sm = ClientOutputSM {
             state_machines: Arc::new(move |out_point_range: OutPointRange| {

@@ -83,3 +83,10 @@ ci-mobile:
 
 ci-audit:
   cargo audit || true
+
+r-build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --release --locked \
+        --bin fedimintd \
+        --bin fedimint-cli

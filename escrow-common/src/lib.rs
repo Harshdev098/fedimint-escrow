@@ -954,7 +954,7 @@ pub enum EscrowInputError {
 pub enum EscrowOutputError {
     #[error("Contract hash mismatch")]
     ContractHashMismatch,
-    #[error("Amount does not cover the creation fee")]
+    #[error("Amount must be larger than the creation fee")]
     AmountBelowCreationFee,
     #[error("Contract already exists")]
     AlreadyExists,

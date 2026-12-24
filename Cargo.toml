@@ -13,18 +13,19 @@ resolver = "2"
 [workspace.package]
 authors = ["The Fedimint Developers"]
 description = "Fedimint Escrow Module"
-documentation = "https://github.com/fedimint/fedimint-escrow/tree/master/docs"
+documentation = "https://github.com/fedimint/fedimint-escrow/tree/main/docs"
 edition = "2024"
 homepage = "https://fedimint.org"
 keywords = ["bitcoin", "ecash", "escrow", "federated"]
+license = "MIT"
 readme = "README.md"
 repository = "https://github.com/fedimint/fedimint-escrow"
-version = "0.0.1"
+version = "0.1.0"
 
 [workspace.metadata]
 authors = ["The Fedimint Developers"]
 description = "Fedimint Escrow Module"
-documentation = "https://github.com/fedimint/fedimint-escrow/tree/master/docs"
+documentation = "https://github.com/fedimint/fedimint-escrow/tree/main/docs"
 edition = "2024"
 homepage = "https://fedimint.org"
 keywords = ["bitcoin", "ecash", "escrow", "federated"]
@@ -52,10 +53,10 @@ fedimint-core = { git = "https://github.com/fedimint/fedimint", rev = "9eb6733ee
 fedimint-derive-secret = { git = "https://github.com/fedimint/fedimint", rev = "9eb6733eeb8c371c015ba1aa35f6dfc717626733" }
 fedimint-dummy-client = { git = "https://github.com/fedimint/fedimint", rev = "9eb6733eeb8c371c015ba1aa35f6dfc717626733" }
 fedimint-dummy-server = { git = "https://github.com/fedimint/fedimint", rev = "9eb6733eeb8c371c015ba1aa35f6dfc717626733" }
-fedimint-escrow-client = { path = "./escrow-client", version = "0.0.1" }
-fedimint-escrow-common = { path = "./escrow-common", version = "0.0.1" }
-fedimint-escrow-reader = { path = "./escrow-reader", version = "0.0.1" }
-fedimint-escrow-server = { path = "./escrow-server", version = "0.0.1" }
+fedimint-escrow-client = { path = "./escrow-client", version = "0.1.0" }
+fedimint-escrow-common = { path = "./escrow-common", version = "0.1.0" }
+fedimint-escrow-reader = { path = "./escrow-reader", version = "0.1.0" }
+fedimint-escrow-server = { path = "./escrow-server", version = "0.1.0" }
 fedimint-logging = { git = "https://github.com/fedimint/fedimint", rev = "9eb6733eeb8c371c015ba1aa35f6dfc717626733" }
 fedimint-server-core = { git = "https://github.com/fedimint/fedimint", rev = "9eb6733eeb8c371c015ba1aa35f6dfc717626733" }
 fedimint-testing = { git = "https://github.com/fedimint/fedimint", rev = "9eb6733eeb8c371c015ba1aa35f6dfc717626733" }
