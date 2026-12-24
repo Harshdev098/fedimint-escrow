@@ -40,16 +40,18 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config cmake
 
       - name: Build
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-lstdc++"
         run: |
-          rustup toolchain install stable --profile minimal
-          cargo +stable build --release --locked --bin "$FEDIMINTD_BIN" --bin "$CLI_BIN"
+          rustup toolchain install 1.93.0 --profile minimal
+          cargo +1.93.0 build --release --locked --bin "$FEDIMINTD_BIN" --bin "$CLI_BIN"
 
       - name: Package
         env:
           TARGET: ${{ matrix.name }}
         run: |
           set -euo pipefail
-          id="${GITHUB_REF_NAME}-${TARGET}"
+          id="${GITHUB_REF_NAME//\//-}-${TARGET}"
           mkdir -p dist/stage/bin
           cp "target/release/$FEDIMINTD_BIN" "target/release/$CLI_BIN" dist/stage/bin/
           tar -czf "dist/fedimint-escrow-${id}.tar.gz" -C dist/stage .

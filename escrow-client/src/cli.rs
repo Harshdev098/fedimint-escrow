@@ -87,6 +87,8 @@ enum Opts {
         #[clap(long, visible_alias = "id")]
         escrow_id: EscrowId,
     },
+    /// Print this client's escrow and arbiter fee public keys
+    Pubkeys,
 
     /// Sign a resolution message or arbiter engagement signature
     SignMessage {
@@ -166,6 +168,10 @@ pub(crate) async fn handle_cli_command(
             arbiter_signature,
         } => submit_arbiter_decision(client, escrow_id, outcome, arbiter_signature).await,
         Opts::ClaimPayout { escrow_id } => claim_payout(client, escrow_id).await,
+        Opts::Pubkeys => Ok(serde_json::json!({
+            "escrow_pubkey": client.escrow_pubkey(),
+            "arbiter_fee_pubkey": client.arbiter_fee_pubkey(),
+        })),
         Opts::TriggerFallback { escrow_id } => trigger_fallback(client, escrow_id).await,
         Opts::SignMessage { message } => sign_message(client, message).await,
     }

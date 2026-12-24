@@ -1547,6 +1547,13 @@ impl EscrowClientModule {
             .get_contract(GetContractParams { escrow_id })
             .await?;
 
+        if let Some(c) = &contract {
+            anyhow::ensure!(
+                c.federation_id == self.federation_id,
+                "contract names a different federation"
+            );
+        }
+
         Ok(contract)
     }
 
