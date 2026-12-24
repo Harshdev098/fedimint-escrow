@@ -15,7 +15,7 @@ use fedimint_core::module::{
 use fedimint_core::secp256k1::PublicKey;
 use fedimint_core::time::duration_since_epoch;
 use fedimint_core::{
-    InPoint, NumPeers, OutPoint, PeerId, apply, async_trait_maybe_send, push_db_pair_items,
+    Amount, InPoint, NumPeers, OutPoint, PeerId, apply, async_trait_maybe_send, push_db_pair_items,
 };
 use fedimint_escrow_common::config::{
     EscrowClientConfig, EscrowConfig, EscrowConfigConsensus, EscrowConfigPrivate,
@@ -29,8 +29,8 @@ use fedimint_escrow_common::rules::{Settlement, check_resolution, resolve_input_
 use fedimint_escrow_common::{
     ClaimPool, ContractHash, Delegation, EscrowCommonInit, EscrowConsensusItem, EscrowContract,
     EscrowId, EscrowInput, EscrowInputError, EscrowModuleTypes, EscrowOutput, EscrowOutputError,
-    EscrowOutputOutcome, EscrowStatus, KIND, MODULE_CONSENSUS_VERSION, Resolution,
-    compute_contract_hash, validate_contract_fields, x_only,
+    EscrowOutputOutcome, KIND, MODULE_CONSENSUS_VERSION, Resolution, compute_contract_hash,
+    validate_contract_fields, x_only,
 };
 use fedimint_server_core::config::PeerHandleOps;
 use fedimint_server_core::migration::ServerModuleDbMigrationFn;
@@ -44,8 +44,8 @@ use tracing::debug;
 mod db;
 use crate::db::{
     ClaimPoolKey, ClaimPoolPrefix, ContractByKeyKey, DbKeyPrefix, EscrowContractKey,
-    EscrowContractPrefix, EscrowOutputOutcomeKey, EscrowOutputOutcomePrefix, UnixTimeVoteKey,
-    UnixTimeVotePrefix,
+    EscrowContractPrefix, EscrowOutputOutcomeKey, EscrowOutputOutcomePrefix, TotalOwedKey,
+    TotalOwedPrefix, UnixTimeVoteKey, UnixTimeVotePrefix,
 };
 
 pub const LOG_MODULE_ESCROW: &str = "fm::module::escrow";
@@ -108,6 +108,16 @@ impl ModuleInit for EscrowInit {
                         EscrowOutputOutcome,
                         contracts,
                         "Escrow Output Outcomes"
+                    );
+                }
+                DbKeyPrefix::TotalOwed => {
+                    push_db_pair_items!(
+                        dbtx,
+                        TotalOwedPrefix,
+                        TotalOwedKey,
+                        Amount,
+                        contracts,
+                        "Total Owed"
                     );
                 }
                 DbKeyPrefix::ContractByKey => {}
@@ -319,6 +329,12 @@ impl ServerModule for Escrow {
         dbtx.insert_entry(&EscrowContractKey(contract.escrow_id), contract)
             .await;
 
+        let owed = total_owed(dbtx)
+            .await
+            .checked_add(contract.amount)
+            .ok_or_else(|| EscrowOutputError::InternalError("total owed overflows".into()))?;
+        dbtx.insert_entry(&TotalOwedKey, &owed).await;
+
         for key in contract.all_keys() {
             dbtx.insert_entry(
                 &ContractByKeyKey {
@@ -360,30 +376,12 @@ impl ServerModule for Escrow {
         audit: &mut Audit,
         module_instance_id: ModuleInstanceId,
     ) {
-        // contracts are liabilities
         audit
             .add_items(
                 dbtx,
                 module_instance_id,
-                &EscrowContractPrefix,
-                |_, contract: EscrowContract| match contract.status {
-                    EscrowStatus::Active | EscrowStatus::Disputed { .. } => {
-                        -(contract.amount.msats as i64)
-                    }
-                    EscrowStatus::Released(_)
-                    | EscrowStatus::Refunded(_)
-                    | EscrowStatus::Split(_) => 0,
-                },
-            )
-            .await;
-        audit
-            .add_items(
-                dbtx,
-                module_instance_id,
-                &ClaimPoolPrefix,
-                |_, pool: ClaimPool| {
-                    -(pool.claimer.iter().map(|(_, a)| a.msats).sum::<u64>() as i64)
-                },
+                &TotalOwedPrefix,
+                |_, owed: Amount| -(owed.msats as i64),
             )
             .await;
     }
@@ -513,6 +511,22 @@ fn verify_contract_hash(contract_hash: &[u8; 32], contract: &EscrowContract) -> 
     ) == ContractHash(*contract_hash)
 }
 
+async fn total_owed(dbtx: &mut DatabaseTransaction<'_>) -> Amount {
+    dbtx.get_value(&TotalOwedKey).await.unwrap_or(Amount::ZERO)
+}
+
+async fn pay_out(
+    dbtx: &mut DatabaseTransaction<'_>,
+    amount: Amount,
+) -> Result<(), EscrowInputError> {
+    let owed = total_owed(dbtx)
+        .await
+        .checked_sub(amount)
+        .ok_or_else(|| EscrowInputError::InternalError("paying out more than is owed".into()))?;
+    dbtx.insert_entry(&TotalOwedKey, &owed).await;
+    Ok(())
+}
+
 impl Escrow {
     async fn consensus_unix_time(&self, dbtx: &mut DatabaseTransaction<'_>) -> u64 {
         let mut times: Vec<u64> = dbtx
@@ -562,6 +576,7 @@ impl Escrow {
         let amounts = match accepted.settlement {
             Settlement::None => Amounts::ZERO,
             Settlement::PayRecipient(amount) | Settlement::PayFunder(amount) => {
+                pay_out(dbtx, amount).await?;
                 Amounts::new_bitcoin(amount)
             }
             Settlement::WriteClaims(claimer) => {
@@ -610,6 +625,7 @@ impl Escrow {
             .ok_or(EscrowInputError::NoPendingClaim)?;
 
         let pub_key = resolve_input_key(&contract, resolution, &stored_key, delegation)?;
+        pay_out(dbtx, amount).await?;
 
         if pool.claimer.is_empty() {
             dbtx.remove_entry(&ClaimPoolKey(escrow_id)).await;

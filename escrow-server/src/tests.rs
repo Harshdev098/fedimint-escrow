@@ -1,7 +1,7 @@
 use assert_matches::assert_matches;
 use fedimint_core::config::FederationId;
 use fedimint_core::db::mem_impl::MemDatabase;
-use fedimint_core::db::{Database, IDatabaseTransactionOpsCoreTyped};
+use fedimint_core::db::{Database, DatabaseTransaction, IDatabaseTransactionOpsCoreTyped};
 use fedimint_core::module::Amounts;
 use fedimint_core::module::registry::ModuleRegistry;
 use fedimint_core::secp256k1::schnorr::Signature;
@@ -17,10 +17,14 @@ use fedimint_escrow_common::{
     compute_contract_hash, compute_escrow_message,
 };
 use fedimint_server_core::ServerModule;
+use futures::StreamExt;
 use rand::rngs::OsRng;
 
 use crate::Escrow;
-use crate::db::{ClaimPoolKey, EscrowContractKey, EscrowOutputOutcomeKey, UnixTimeVoteKey};
+use crate::db::{
+    ClaimPoolKey, ClaimPoolPrefix, EscrowContractKey, EscrowContractPrefix, EscrowOutputOutcomeKey,
+    TotalOwedKey, UnixTimeVoteKey,
+};
 
 fn make_escrow() -> Escrow {
     Escrow {
@@ -32,6 +36,49 @@ fn make_escrow() -> Escrow {
         },
         num_peers: NumPeers::from(1usize),
     }
+}
+
+async fn store_contract(dbtx: &mut DatabaseTransaction<'_>, contract: &EscrowContract) {
+    dbtx.insert_entry(&EscrowContractKey(contract.escrow_id), contract)
+        .await;
+    let owed = dbtx.get_value(&TotalOwedKey).await.unwrap_or(Amount::ZERO);
+    dbtx.insert_entry(&TotalOwedKey, &(owed + contract.amount))
+        .await;
+}
+
+/// What the old audit computed: Active and Disputed contracts plus unclaimed
+/// pool entries
+async fn recount_owed(dbtx: &mut DatabaseTransaction<'_>) -> Amount {
+    let contracts: Vec<EscrowContract> = dbtx
+        .find_by_prefix(&EscrowContractPrefix)
+        .await
+        .map(|(_, c)| c)
+        .collect()
+        .await;
+    let pools: Vec<ClaimPool> = dbtx
+        .find_by_prefix(&ClaimPoolPrefix)
+        .await
+        .map(|(_, p)| p)
+        .collect()
+        .await;
+
+    let in_contracts: u64 = contracts
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.status,
+                EscrowStatus::Active | EscrowStatus::Disputed { .. }
+            )
+        })
+        .map(|c| c.amount.msats)
+        .sum();
+    let in_pools: u64 = pools
+        .iter()
+        .flat_map(|p| p.claimer.iter())
+        .map(|(_, a)| a.msats)
+        .sum();
+
+    Amount::from_msats(in_contracts + in_pools)
 }
 
 fn make_keypair() -> Keypair {
@@ -149,6 +196,15 @@ async fn test_process_output_valid_contract_stored() {
 
     let amounts = result.unwrap();
     assert_eq!(amounts.amounts, Amounts::new_bitcoin(contract.amount));
+    // the fee is not owed to anyone, only the locked amount is
+    let owed = dbtx
+        .to_ref_with_prefix_module_id(42)
+        .0
+        .into_nc()
+        .get_value(&TotalOwedKey)
+        .await;
+    assert_eq!(owed, Some(contract.amount));
+
     let fee = escrow.cfg.consensus.fee_consensus.creation_fee(4);
     assert_eq!(amounts.fees, Amounts::new_bitcoin(fee));
 
@@ -603,9 +659,7 @@ async fn test_funder_release_valid() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
 
     let input = EscrowInput::new_v0(
         contract.escrow_id,
@@ -657,9 +711,7 @@ async fn test_funder_release_wrong_signature_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
 
     // recipient signing instead of funder
     let input = EscrowInput::new_v0(
@@ -704,9 +756,7 @@ async fn test_funder_release_signs_refund_outcome_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
 
     // funder signs the Refund outcome, which is invalid for happy path
     let input = EscrowInput::new_v0(
@@ -748,9 +798,7 @@ async fn test_funder_release_already_released_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
 
     let input = EscrowInput::new_v0(
         contract.escrow_id,
@@ -791,9 +839,7 @@ async fn test_funder_release_after_dispute_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
 
     // a perfectly valid release signature is useless once the arbiter is engaged
     let input = EscrowInput::new_v0(
@@ -868,9 +914,7 @@ async fn test_engage_arbiter_valid_at_exact_timeout() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     // federation time equals the timeout
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &1_000)
@@ -930,9 +974,7 @@ async fn test_engage_arbiter_before_timeout_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     // one second before the timeout
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &999)
@@ -982,9 +1024,7 @@ async fn test_engage_arbiter_by_arbiter_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &2_000)
         .await;
@@ -1028,9 +1068,7 @@ async fn test_engage_arbiter_wrong_signature_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &2_000)
         .await;
@@ -1080,9 +1118,7 @@ async fn test_engage_arbiter_twice_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &2_000)
         .await;
@@ -1133,9 +1169,7 @@ async fn test_arbiter_release_valid() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &4_000)
         .await;
@@ -1162,6 +1196,13 @@ async fn test_arbiter_release_valid() {
         .await
         .unwrap();
     assert!(matches!(stored.status, EscrowStatus::Released(_)));
+
+    // a ruling only moves the money into the pool
+    assert_eq!(
+        module_dbtx.get_value(&TotalOwedKey).await,
+        Some(contract.amount)
+    );
+    assert_eq!(recount_owed(&mut module_dbtx).await, contract.amount);
 
     // recipient gets amount - fee, the fee key gets the fee
     let pool = module_dbtx
@@ -1206,9 +1247,7 @@ async fn test_arbiter_refund_valid() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &4_000)
         .await;
@@ -1274,9 +1313,7 @@ async fn test_arbiter_split_valid() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &4_000)
         .await;
@@ -1344,9 +1381,7 @@ async fn test_arbiter_ruling_at_resolve_by_valid() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     // federation time equals resolve_by: the arbiter still has time
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &5_000)
@@ -1393,9 +1428,7 @@ async fn test_arbiter_ruling_after_resolve_by_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     // one second after resolve_by
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &5_001)
@@ -1442,9 +1475,7 @@ async fn test_arbiter_wrong_signature_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &4_000)
         .await;
@@ -1509,9 +1540,7 @@ async fn test_arbiter_outcome_mismatch_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &4_000)
         .await;
@@ -1555,9 +1584,7 @@ async fn test_arbiter_ruling_on_active_contract_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &2_000)
         .await;
@@ -1604,9 +1631,7 @@ async fn test_arbiter_ruling_twice_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &4_000)
         .await;
@@ -1664,9 +1689,7 @@ async fn test_arbiter_ruling_by_stranger_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &4_000)
         .await;
@@ -1718,9 +1741,7 @@ async fn test_arbiter_ruling_with_existing_claim_pool_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&ClaimPoolKey(contract.escrow_id), &existing_pool)
         .await;
@@ -1787,9 +1808,7 @@ async fn test_fallback_refund_valid() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &5_001)
         .await;
@@ -1852,9 +1871,7 @@ async fn test_fallback_before_resolve_by_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     // the arbiter can still rule at exactly resolve_by
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &5_000)
@@ -1900,9 +1917,7 @@ async fn test_fallback_by_arbiter_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &5_001)
         .await;
@@ -1943,9 +1958,7 @@ async fn test_fallback_on_active_contract_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &9_000)
         .await;
@@ -1992,9 +2005,7 @@ async fn test_fallback_ignores_policy_sent_in_input() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &5_001)
         .await;
@@ -2064,9 +2075,7 @@ async fn test_fallback_swaps_arbiter() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &5_001)
         .await;
@@ -2138,9 +2147,7 @@ async fn test_swapped_arbiter_replaces_old_arbiter() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &5_001)
         .await;
@@ -2238,9 +2245,7 @@ async fn test_second_fallback_after_swap_refunds() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&UnixTimeVoteKey(PeerId::from(0u16)), &5_001)
         .await;
@@ -2316,9 +2321,7 @@ async fn test_claim_payout_valid() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&ClaimPoolKey(contract.escrow_id), &pool)
         .await;
@@ -2405,9 +2408,7 @@ async fn test_claim_payout_twice_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&ClaimPoolKey(contract.escrow_id), &pool)
         .await;
@@ -2465,9 +2466,7 @@ async fn test_claim_payout_by_party_not_in_pool_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&ClaimPoolKey(contract.escrow_id), &pool)
         .await;
@@ -2523,9 +2522,7 @@ async fn test_claim_payout_by_third_party_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&ClaimPoolKey(contract.escrow_id), &pool)
         .await;
@@ -2566,9 +2563,7 @@ async fn test_claim_payout_without_pool_rejected() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
 
     let input = EscrowInput::new_v0(
         contract.escrow_id,
@@ -2622,9 +2617,7 @@ async fn test_claim_payout_matches_key_by_x_only() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
     module_dbtx
         .insert_entry(&ClaimPoolKey(contract.escrow_id), &pool)
         .await;
@@ -2669,9 +2662,7 @@ async fn test_full_dispute_flow_to_claims() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+    store_contract(&mut module_dbtx, &contract).await;
 
     // the timeout passes and the funder engages the arbiter
     module_dbtx
@@ -2773,6 +2764,12 @@ async fn test_full_dispute_flow_to_claims() {
         .await
         .unwrap();
     assert!(matches!(stored.status, EscrowStatus::Refunded(_)));
+
+    assert_eq!(
+        module_dbtx.get_value(&TotalOwedKey).await,
+        Some(Amount::ZERO)
+    );
+    assert_eq!(recount_owed(&mut module_dbtx).await, Amount::ZERO);
 }
 
 #[test_log::test(tokio::test)]
@@ -2941,11 +2938,13 @@ async fn test_inputs_never_carry_a_fee() {
         base: Amount::from_sats(100),
         per_key: Amount::from_sats(100),
     };
+
     let db = Database::new(MemDatabase::new(), ModuleRegistry::default());
     let funder_kp = make_keypair();
     let recipient_kp = make_keypair();
     let arbiter_kp = make_keypair();
     let fee_kp = make_keypair();
+
     let contract = make_contract(
         &funder_kp,
         &recipient_kp,
@@ -2960,9 +2959,8 @@ async fn test_inputs_never_carry_a_fee() {
 
     let mut dbtx = db.begin_transaction_nc().await;
     let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
-    module_dbtx
-        .insert_entry(&EscrowContractKey(contract.escrow_id), &contract)
-        .await;
+
+    store_contract(&mut module_dbtx, &contract).await;
 
     let release = EscrowInput::new_v0(
         contract.escrow_id,
@@ -2970,30 +2968,42 @@ async fn test_inputs_never_carry_a_fee() {
             funder_signature: sign_release(&funder_kp, &contract),
         },
     );
+
+    // Create another contract for the claim payout test.
+    let mut other = contract.clone();
+    other.escrow_id = EscrowId([9u8; 32]);
+
+    store_contract(&mut module_dbtx, &other).await;
+
     let meta = escrow
         .process_input(&mut module_dbtx, &release, dummy_in_point())
         .await
         .unwrap();
+
     assert_eq!(meta.amount.fees, Amounts::ZERO);
 
-    // a claim pays out its full entry
+    // A claim pays out its full entry.
     let pool = ClaimPool {
-        escrow_id: contract.escrow_id,
+        escrow_id: other.escrow_id,
         claimer: vec![(recipient_kp.public_key(), Amount::from_sats(980))],
     };
+
     module_dbtx
-        .insert_entry(&ClaimPoolKey(contract.escrow_id), &pool)
+        .insert_entry(&ClaimPoolKey(other.escrow_id), &pool)
         .await;
+
     let claim = EscrowInput::new_v0(
-        contract.escrow_id,
+        other.escrow_id,
         Resolution::ClaimPayout {
             claimer_pubkey: recipient_kp.public_key(),
         },
     );
+
     let meta = escrow
         .process_input(&mut module_dbtx, &claim, dummy_in_point())
         .await
         .unwrap();
+
     assert_eq!(meta.amount.fees, Amounts::ZERO);
     assert_eq!(
         meta.amount.amounts,
@@ -3033,4 +3043,56 @@ async fn test_process_output_amount_not_above_creation_fee_rejected() {
         .await;
 
     assert_matches!(result, Err(EscrowOutputError::AmountBelowCreationFee));
+}
+
+#[test_log::test(tokio::test)]
+async fn test_total_owed_follows_the_money() {
+    let escrow = make_escrow();
+    let db = Database::new(MemDatabase::new(), ModuleRegistry::default());
+    let funder_kp = make_keypair();
+    let recipient_kp = make_keypair();
+    let contract = make_contract(
+        &funder_kp,
+        &recipient_kp,
+        &make_keypair(),
+        &make_keypair(),
+        Amount::from_sats(1000),
+        Amount::from_sats(20),
+        10_000,
+        3_600,
+        FallbackPolicy::Refund,
+    );
+
+    let mut dbtx = db.begin_transaction_nc().await;
+    let mut module_dbtx = dbtx.to_ref_with_prefix_module_id(42).0.into_nc();
+
+    // creating adds the locked amount, not the fee
+    escrow
+        .process_output(
+            &mut module_dbtx,
+            &EscrowOutput::new_v0(contract.clone()),
+            dummy_out_point(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        module_dbtx.get_value(&TotalOwedKey).await,
+        Some(contract.amount)
+    );
+
+    // the release pays the recipient in the same transaction
+    let release = EscrowInput::new_v0(
+        contract.escrow_id,
+        Resolution::FunderRelease {
+            funder_signature: sign_release(&funder_kp, &contract),
+        },
+    );
+    escrow
+        .process_input(&mut module_dbtx, &release, dummy_in_point())
+        .await
+        .unwrap();
+    assert_eq!(
+        module_dbtx.get_value(&TotalOwedKey).await,
+        Some(Amount::ZERO)
+    );
 }

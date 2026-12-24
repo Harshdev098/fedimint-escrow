@@ -1,5 +1,5 @@
 use fedimint_core::encoding::{Decodable, Encodable};
-use fedimint_core::{OutPoint, PeerId, impl_db_lookup, impl_db_record};
+use fedimint_core::{Amount, OutPoint, PeerId, impl_db_lookup, impl_db_record};
 use fedimint_escrow_common::{ClaimPool, EscrowContract, EscrowId, EscrowOutputOutcome};
 use serde::Serialize;
 use strum_macros::EnumIter;
@@ -12,6 +12,7 @@ pub enum DbKeyPrefix {
     UnixTimeVote = 0x32,
     OutputOutcome = 0x33,
     ContractByKey = 0x34,
+    TotalOwed = 0x35,
 }
 
 #[derive(Debug, Clone, Encodable, Decodable, Eq, PartialEq, Hash, Serialize)]
@@ -91,3 +92,16 @@ impl_db_lookup!(
     key = EscrowOutputOutcomeKey,
     query_prefix = EscrowOutputOutcomePrefix
 );
+
+#[derive(Debug, Clone, Encodable, Decodable, Eq, PartialEq, Hash, Serialize)]
+pub struct TotalOwedKey;
+
+#[derive(Debug, Encodable, Decodable)]
+pub struct TotalOwedPrefix;
+
+impl_db_record!(
+    key = TotalOwedKey,
+    value = Amount,
+    db_prefix = DbKeyPrefix::TotalOwed
+);
+impl_db_lookup!(key = TotalOwedKey, query_prefix = TotalOwedPrefix);
