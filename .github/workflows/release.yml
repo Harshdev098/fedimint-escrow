@@ -9,8 +9,8 @@ permissions:
   contents: read
 
 env:
-  FEDIMINTD_BIN: fedimintd
-  CLI_BIN: fedimint-cli
+  FEDIMINTD_BIN: fedimintd-escrow
+  CLI_BIN: fedimint-escrow-cli
 
 jobs:
   build:
@@ -69,6 +69,24 @@ jobs:
           cp "target/release/$FEDIMINTD_BIN" "target/release/$CLI_BIN" dist/stage/bin/
           tar -czf "dist/fedimint-escrow-${id}.tar.gz" -C dist/stage .
           (cd dist && shasum -a 256 "fedimint-escrow-${id}.tar.gz" > "fedimint-escrow-${id}.tar.gz.sha256")
+
+      - name: Build .deb and .rpm (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.0
+          GOPATH="$(go env GOPATH)"
+          export PATH="$GOPATH/bin:$PATH"
+          version=
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="0.0.0-dev.g${GITHUB_SHA::7}"
+          fi
+          scripts/release/package-linux.sh dist/stage/bin "$version" dist
+
+      - name: Smoke test packages (Linux)
+        if: runner.os == 'Linux'
+        run: scripts/release/test-packages.sh dist
 
       - name: Smoke test on the build host
         run: |
