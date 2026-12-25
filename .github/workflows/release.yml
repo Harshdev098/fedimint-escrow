@@ -39,12 +39,25 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config cmake
 
+      # The final link of each binary (lto = true) peaks at about 14 GB on the
+      # 16 GB arm runner. Swap gives it room.
+      - name: Add swap (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
       - name: Build
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-lstdc++"
         run: |
           rustup toolchain install 1.93.0 --profile minimal
-          cargo +1.93.0 build --release --locked --bin "$FEDIMINTD_BIN" --bin "$CLI_BIN"
+          # one binary at a time: linking both together doubles the memory
+          cargo +1.93.0 build --release --locked --bin "$FEDIMINTD_BIN"
+          cargo +1.93.0 build --release --locked --bin "$CLI_BIN"
 
       - name: Package
         env:
