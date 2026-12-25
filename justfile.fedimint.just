@@ -84,9 +84,18 @@ ci-mobile:
 ci-audit:
   cargo audit || true
 
+# build the binaries for release
 r-build:
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --release --locked \
         --bin fedimintd \
         --bin fedimint-cli
+
+# build .deb and .rpm from the binaries in target/release (needs nfpm)
+package-linux version="0.0.0-dev":
+  scripts/release/package-linux.sh target/release {{version}} dist-packages
+
+# install the packages from dist-packages in clean containers (needs Docker)
+test-packages:
+  scripts/release/test-packages.sh dist-packages

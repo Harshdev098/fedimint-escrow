@@ -2,6 +2,7 @@
 /target-nix
 /tmp/
 /result
+dist-packages/
 
 
 .cargo/registry

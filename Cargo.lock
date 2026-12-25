@@ -3383,18 +3383,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fedimint-escrow-fedimintd"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "fedimint-build",
- "fedimint-core",
- "fedimint-escrow-server",
- "fedimintd",
- "tokio",
-]
-
-[[package]]
 name = "fedimint-escrow-reader"
 version = "0.1.0"
 dependencies = [
@@ -4674,6 +4662,18 @@ dependencies = [
 name = "fedimintd-envs"
 version = "0.14.0-alpha"
 source = "git+https://github.com/fedimint/fedimint?rev=9eb6733eeb8c371c015ba1aa35f6dfc717626733#9eb6733eeb8c371c015ba1aa35f6dfc717626733"
+
+[[package]]
+name = "fedimintd-escrow"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fedimint-build",
+ "fedimint-core",
+ "fedimint-escrow-server",
+ "fedimintd",
+ "tokio",
+]
 
 [[package]]
 name = "ff"

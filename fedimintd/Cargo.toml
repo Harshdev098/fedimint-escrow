@@ -1,19 +1,19 @@
 [package]
 authors.workspace = true
-description = "fedimintd built with the escrow module"
+description = "fedimintd built with the escrow module enabled"
 documentation.workspace = true
 edition.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 license.workspace = true
-name = "fedimint-escrow-fedimintd"
+name = "fedimintd-escrow"
 publish = false
 readme.workspace = true
 repository.workspace = true
 version.workspace = true
 
 [[bin]]
-name = "fedimintd"
+name = "fedimintd-escrow"
 path = "src/main.rs"
 
 [dependencies]

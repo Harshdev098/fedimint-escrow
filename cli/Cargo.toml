@@ -1,6 +1,6 @@
 [package]
 authors.workspace = true
-description = "fedimint-cli built with the escrow module"
+description = "fedimint-cli built with the escrow module enabled"
 documentation.workspace = true
 edition.workspace = true
 homepage.workspace = true
@@ -12,7 +12,7 @@ repository.workspace = true
 version.workspace = true
 
 [[bin]]
-name = "fedimint-cli"
+name = "fedimint-escrow-cli"
 path = "src/main.rs"
 
 [dependencies]
