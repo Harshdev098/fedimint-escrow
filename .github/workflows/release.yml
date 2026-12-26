@@ -44,11 +44,27 @@ jobs:
       - name: Add swap (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo fallocate -l 8G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          set -euo pipefail
+
+          # Check whether swap is already enabled
+          if sudo swapon --show=NAME --noheadings | grep -qx '/swapfile'; then
+            echo "/swapfile is already active"
+          else
+            # Remove an existing inactive swapfile
+            if [ -e /swapfile ]; then
+              sudo swapoff /swapfile 2>/dev/null || true
+              sudo rm -f /swapfile
+            fi
+
+            # Create and enable swap
+            sudo fallocate -l 8G /swapfile
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+          fi
+
           free -h
+          sudo swapon --show
 
       - name: Build
         env:
@@ -112,7 +128,10 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.name }}
-          path: dist/*.tar.gz*
+          path: |
+            dist/*.tar.gz*
+            dist/*.deb*
+            dist/*.rpm*
 
   publish:
     name: "Publish GitHub release"
